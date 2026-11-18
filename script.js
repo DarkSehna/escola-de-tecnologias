@@ -21,6 +21,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Aplica a visibilidade das ferramentas salva pelos professores
     applySavedToolVisibility();
+    syncRemoteVisibility();
 
     // Inicializa a proteção de dispositivos para cards de desktop
     initDeviceProtection();
@@ -147,7 +148,8 @@ function switchTab(tabName) {
 // A visibilidade das ferramentas é controlada a partir do painel na pasta portal-professor/
 
 /**
- * Lê a localStorage e oculta/mostra os cards dos simuladores
+ * Lê o estado de visibilidade (com fallback seguro Default-Off para IAs)
+ * e oculta/mostra os cards dos simuladores
  */
 function applySavedToolVisibility() {
     let visibilityState = {};
@@ -159,7 +161,21 @@ function applySavedToolVisibility() {
     const tools = document.querySelectorAll('[data-tool-id]');
     tools.forEach(card => {
         const toolId = card.getAttribute('data-tool-id');
-        if (visibilityState[toolId] === false) {
+        let isVisible = true;
+        if (window.TitanTechConfig && typeof window.TitanTechConfig.getEffectiveVisibility === 'function') {
+            isVisible = window.TitanTechConfig.getEffectiveVisibility(toolId, visibilityState);
+        } else {
+            const defaultBlocked = ['assistente-games', 'assistente-robotica', 'assistente-treinamento', 'telemetria-coaching', 'seletor-prompts'];
+            if (typeof visibilityState[toolId] === 'boolean') {
+                isVisible = visibilityState[toolId];
+            } else if (defaultBlocked.includes(toolId)) {
+                isVisible = false;
+            } else {
+                isVisible = true;
+            }
+        }
+
+        if (!isVisible) {
             card.classList.add('hidden-by-teacher');
         } else {
             card.classList.remove('hidden-by-teacher');
@@ -167,11 +183,50 @@ function applySavedToolVisibility() {
     });
 }
 
+/**
+ * Consulta a API do Cloudflare Worker para sincronizar a visibilidade em tempo real
+ */
+async function syncRemoteVisibility() {
+    if (window.TitanTechConfig && typeof window.TitanTechConfig.fetchRemoteVisibility === 'function') {
+        const res = await window.TitanTechConfig.fetchRemoteVisibility();
+        if (res && res.state) {
+            applySavedToolVisibility();
+        }
+    } else {
+        try {
+            const res = await fetch('https://portal-locks-api.gabrielsehna.workers.dev/api/tools-visibility', {
+                cache: 'no-store'
+            });
+            if (res.ok) {
+                const data = await res.json();
+                const state = data.visibilityState || data.tools;
+                if (state) {
+                    localStorage.setItem('titanTech_tool_visibility', JSON.stringify(state));
+                    applySavedToolVisibility();
+                }
+            }
+        } catch (e) {}
+    }
+}
+
+// Sincronização entre abas e eventos locais
 window.addEventListener('storage', (e) => {
     if (e.key === 'titanTech_tool_visibility') {
         applySavedToolVisibility();
     }
 });
+
+window.addEventListener('titanTech_visibility_updated', () => {
+    applySavedToolVisibility();
+});
+
+// Sincronização automática com a nuvem ao focar na janela
+window.addEventListener('focus', () => {
+    syncRemoteVisibility();
+});
+
+// Polling suave a cada 15s para refletir comandos do professor
+setInterval(syncRemoteVisibility, 15000);
 
 /**
  * Detecta se o usuário está acessando em dispositivo móvel ou tela estreita

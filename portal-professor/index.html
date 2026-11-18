@@ -52,6 +52,10 @@
                     <div class="admin-welcome">
                         <span class="admin-badge" id="admin-badge-name">Professor</span>
                         <p class="admin-desc">Gerencie a visibilidade dos simuladores do laboratório em tempo real.</p>
+                        <div class="sync-status" id="sync-status-indicator" style="font-size: 0.8rem; color: #9ca3af; margin-top: 0.35rem; display: flex; align-items: center; gap: 0.5rem;">
+                            <span class="sync-dot" id="sync-status-dot" style="width: 8px; height: 8px; border-radius: 50%; background: #10b981; display: inline-block;"></span>
+                            <span id="sync-status-text">Sincronizado com a nuvem</span>
+                        </div>
                     </div>
                     <button id="btn-logout" class="logout-btn">Sair do Painel</button>
                 </div>
@@ -197,6 +201,7 @@
     </div>
 
     <script src="../theme-toggle.js"></script>
+    <script src="../tools-config.js"></script>
     <script src="script.js"></script>
 </body>
 </html>
