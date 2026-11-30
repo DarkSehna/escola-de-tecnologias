@@ -253,7 +253,9 @@ const appState = {
     currentPersona: PERSONAS_CONFIG['gamemaker'],
     memoriaConfig: MEMORIA_MAP,
     conversationHistory: [],
-    lastFailedRequest: null
+    lastFailedRequest: null,
+    isRequestInFlight: false,
+    memoryCache: {}
 };
 
 // MAPA DE DISPONIBILIDADE DOS SUB-SELETORES / PERSONAS DA IA
@@ -411,7 +413,7 @@ function saveChatToStorage() {
         const uiMessages = [];
         const bubbleNodes = chatHistoryEl.querySelectorAll('.chat-message');
         bubbleNodes.forEach(node => {
-            if (node.id === 'loading-bubble') return;
+            if (node.id === 'loading-bubble' || node.id === 'error-bubble-card') return;
             const isUser = node.classList.contains('user');
             const bubbleContent = node.querySelector('.message-bubble')?.innerHTML || '';
             uiMessages.push({
@@ -423,6 +425,7 @@ function saveChatToStorage() {
         const dataToSave = {
             apiHistory: appState.conversationHistory,
             uiMessages: uiMessages,
+            lastFailedRequest: appState.lastFailedRequest || null,
             updatedAt: new Date().toISOString()
         };
 
@@ -442,6 +445,7 @@ function loadChatFromStorage(subId) {
         if (!data || !data.uiMessages || data.uiMessages.length === 0) return false;
 
         appState.conversationHistory = data.apiHistory || [];
+        appState.lastFailedRequest = data.lastFailedRequest || null;
 
         const chatHistoryEl = document.getElementById('chat-history');
         if (!chatHistoryEl) return false;
@@ -475,6 +479,7 @@ function clearCurrentChatHistory() {
     } catch (e) {}
 
     appState.conversationHistory = [];
+    appState.lastFailedRequest = null;
 
     const subObj = AREAS_CONFIG[appState.area].seletores.find(s => s.id === appState.subSeletor);
     updateWelcomeCard(subObj);
@@ -529,6 +534,7 @@ function selectSubselector(subId) {
 
     if (!hasLoadedHistory) {
         appState.conversationHistory = [];
+    appState.lastFailedRequest = null;
     }
 
     // Atualiza status do cabeçalho e estado do chat (habilitado/desabilitado)
@@ -855,6 +861,10 @@ function togglePasswordVisibility() {
 // LER O CONTEÚDO COMPLETO DOS ARQUIVOS DE MEMÓRIA DA PASTA ATIVA (VIA MANIFEST FILES.JSON OU FALLBACK)
 async function loadActiveMemoryContext() {
     const subId = appState.subSeletor;
+    if (appState.memoryCache && appState.memoryCache[subId] !== undefined) {
+        return appState.memoryCache[subId];
+    }
+
     const basePath = appState.currentMemoryPath;
     let files = [];
 
@@ -875,21 +885,23 @@ async function loadActiveMemoryContext() {
         files = MEMORY_INDEX[subId] || [];
     }
 
-    let combinedText = "";
-
-    for (const file of files) {
+    const texts = await Promise.all(files.map(async (file) => {
         try {
-            const fileUrl = `${basePath}${file}`;
-            const res = await fetch(fileUrl);
+            const res = await fetch(`${basePath}${file}`);
             if (res.ok) {
                 const text = await res.text();
-                combinedText += `\n\n=== MEMÓRIA DO PROFESSOR (${file}) ===\n${text}`;
+                return `\n\n=== MEMÓRIA DO PROFESSOR (${file}) ===\n${text}`;
             }
         } catch (err) {
             console.warn(`[Assistente IA] Não foi possível carregar ${file}:`, err);
         }
-    }
+        return '';
+    }));
 
+    const combinedText = texts.join('');
+    if (appState.memoryCache) {
+        appState.memoryCache[subId] = combinedText;
+    }
     return combinedText;
 }
 
@@ -938,28 +950,32 @@ function prepareGeminiContents(userPrompt) {
 }
 
 // CHAMAR A API REST DO GOOGLE GEMINI (DIRETO OU VIA PROXY DA ESCOLA)
-async function callGeminiApi(userPrompt, retryCount = 0) {
+async function callGeminiApi(userPrompt, retryCount = 0, modelIndex = 0) {
     const userKey = getSavedApiKey();
     const effectiveKey = getEffectiveApiKey();
     const proxyUrl = DEFAULT_TEACHER_PROXY_URL;
 
-    // Modelos oficiais do Google Gemini (Sincronizados com Cloudflare Worker: gemini-3.8-flash / gemini-3.8-lite)
+    // Modelos oficiais do Google Gemini (Sincronizados com Cloudflare Worker)
     const preferredModel = 'gemini-3.8-flash';
-    const fallbackModel = 'gemini-3.8-lite';
+    const fallbackModel = 'gemini-3.5-flash-lite';
+    const modelChain = [preferredModel, fallbackModel, 'gemini-2.5-flash-lite'];
+    const activeModel = modelChain[modelIndex] || preferredModel;
 
+    const directKey = userKey || (!proxyUrl ? effectiveKey : '');
     let endpoint = "";
-    if (userKey) {
-        endpoint = `https://generativelanguage.googleapis.com/v1/models/${preferredModel}:generateContent?key=${encodeURIComponent(userKey)}`;
+    let fetchHeaders = { 'Content-Type': 'application/json' };
+
+    if (directKey) {
+        endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
+        fetchHeaders['x-goog-api-key'] = directKey;
     } else if (proxyUrl) {
         endpoint = proxyUrl;
-    } else if (effectiveKey) {
-        endpoint = `https://generativelanguage.googleapis.com/v1/models/${preferredModel}:generateContent?key=${encodeURIComponent(effectiveKey)}`;
     } else {
         openApiKeyModal();
         throw new Error("Por favor, insira uma Chave de API do Gemini ou configure o Proxy da Escola.");
     }
 
-    // 1. Carrega o contexto dos arquivos .md da memória
+    // 1. Carrega o contexto dos arquivos .md da memória (com cache em memória)
     const memoryContext = await loadActiveMemoryContext();
 
     // 2. Obtém a Instrução do Sistema (Persona + Tópico Ativo + Memória Fixa + Diretrizes Universais)
@@ -975,7 +991,7 @@ async function callGeminiApi(userPrompt, retryCount = 0) {
     const payloadContents = prepareGeminiContents(userPrompt);
 
     const payload = {
-        model: preferredModel,
+        model: activeModel,
         system_instruction: {
             parts: [{ text: fullPersonaInstruction }]
         },
@@ -986,22 +1002,37 @@ async function callGeminiApi(userPrompt, retryCount = 0) {
         }
     };
 
-    // 4. Configuração de Timeout estendido de 60 segundos com AbortController
+    const requestBody = JSON.stringify(payload);
+    const payloadKb = (new Blob([requestBody]).size / 1024).toFixed(1);
+    console.log(`[Assistente IA] Enviando para ${activeModel} (${payloadKb} KB)...`);
+
+    // 4. Timeout de 30s por tentativa quando há fallback, ou 60s na última tentativa
+    const hasNextFallback = modelIndex + 1 < modelChain.length;
+    const timeoutMs = hasNextFallback ? 30000 : 60000;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     let response;
     try {
         response = await fetch(endpoint, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
+            headers: fetchHeaders,
+            body: requestBody,
             signal: controller.signal
         });
         clearTimeout(timeoutId);
     } catch (fetchErr) {
         clearTimeout(timeoutId);
         if (fetchErr.name === 'AbortError') {
+            if (hasNextFallback) {
+                const nextModel = modelChain[modelIndex + 1];
+                console.warn(`[Assistente IA] Timeout em ${activeModel}. Tentando modelo alternativo ${nextModel}...`);
+                const loadingStatusEl = document.getElementById('loading-status-text');
+                if (loadingStatusEl) {
+                    loadingStatusEl.textContent = `Modelo ${activeModel} demorou. Tentando ${nextModel}...`;
+                }
+                return await callGeminiApi(userPrompt, 0, modelIndex + 1);
+            }
             throw new Error("A requisição demorou mais de 60 segundos para responder (Timeout). Tente refazer a pergunta.");
         }
         throw new Error(`Não foi possível conectar ao Proxy/API. Caso esteja usando o Cloudflare Worker, certifique-se de configurar os cabeçalhos CORS no Worker ou clique em 🔑 API Key para informar sua chave própria.`);
@@ -1032,54 +1063,40 @@ async function callGeminiApi(userPrompt, retryCount = 0) {
             quotaErr.type = 'QUOTA_EXCEEDED';
             throw quotaErr;
         }
-        
-        // 2. Auto-retry transparente apenas para instabilidade momentânea (503 / High Demand)
+
+        // 2. Fallback automático para modelo alternativo se o modelo atual falhar (404 / 502 / 503)
+        const isModelOrUpstreamFailure =
+            response.status === 404 || data.error?.code === 404 ||
+            response.status === 502 || response.status === 503 ||
+            errMsg.toLowerCase().includes('high demand') ||
+            errMsg.toLowerCase().includes('temporarily unavailable');
+
+        if (isModelOrUpstreamFailure && hasNextFallback) {
+            const nextModel = modelChain[modelIndex + 1];
+            console.warn(`[Assistente IA] ${activeModel} falhou (HTTP ${response.status}). Tentando ${nextModel}...`);
+            const loadingStatusEl = document.getElementById('loading-status-text');
+            if (loadingStatusEl) {
+                loadingStatusEl.textContent = `Alternando para ${nextModel}...`;
+            }
+            return await callGeminiApi(userPrompt, 0, modelIndex + 1);
+        }
+
+        // 3. Auto-retry para instabilidade momentânea se não houver mais fallback
         const isHighDemand = errMsg.toLowerCase().includes("high demand") ||
                              errMsg.includes("503") ||
                              errMsg.toLowerCase().includes("temporarily unavailable");
 
-        if (isHighDemand && retryCount < 2) {
+        if (isHighDemand && retryCount < 1) {
             const delaySec = (retryCount + 1) * 2.5;
-            console.warn(`[Assistente IA] Alta demanda detectada (${errMsg}). Re-tentando em ${delaySec}s (tentativa ${retryCount + 1}/2)...`);
-            
+            console.warn(`[Assistente IA] Alta demanda detectada (${errMsg}). Re-tentando em ${delaySec}s...`);
             const loadingStatusEl = document.getElementById('loading-status-text');
             if (loadingStatusEl) {
-                loadingStatusEl.textContent = `Alta demanda na IA. Tentando novamente em ${delaySec.toFixed(0)}s (Tentativa ${retryCount + 1}/2)...`;
+                loadingStatusEl.textContent = `Alta demanda na IA. Tentando novamente em ${delaySec.toFixed(0)}s...`;
             }
-            
             await new Promise(r => setTimeout(r, delaySec * 1000));
-            return await callGeminiApi(userPrompt, retryCount + 1);
+            return await callGeminiApi(userPrompt, retryCount + 1, modelIndex);
         }
 
-        // Se a chamada for direta com chave do usuário e o modelo preferredModel falhar por 404, tenta o fallbackModel
-        if (userKey && (data.error?.code === 404 || response.status === 404) && endpoint.includes(preferredModel)) {
-            console.warn(`[Assistente IA] Modelo ${preferredModel} indisponível para esta chave. Tentando ${fallbackModel}...`);
-            const fallbackEndpoint = `https://generativelanguage.googleapis.com/v1/models/${fallbackModel}:generateContent?key=${encodeURIComponent(userKey)}`;
-            
-            const fbController = new AbortController();
-            const fbTimeoutId = setTimeout(() => fbController.abort(), 60000);
-            
-            const fbRes = await fetch(fallbackEndpoint, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload),
-                signal: fbController.signal
-            }).catch(() => null);
-            clearTimeout(fbTimeoutId);
-
-            if (fbRes && fbRes.ok) {
-                const fbData = await fbRes.json().catch(() => ({}));
-                if (!fbData.error) {
-                    const fbText = fbData.candidates?.[0]?.content?.parts?.[0]?.text || fbData.text || fbData.response;
-                    if (fbText) {
-                        appState.conversationHistory.push({ role: "user", parts: [{ text: userPrompt }] });
-                        appState.conversationHistory.push({ role: "model", parts: [{ text: fbText }] });
-                        return fbText;
-                    }
-                }
-            }
-        }
-        
         throw new Error(errMsg);
     }
 
@@ -1094,214 +1111,6 @@ async function callGeminiApi(userPrompt, retryCount = 0) {
     appState.conversationHistory.push({ role: "model", parts: [{ text: textResult }] });
 
     return textResult;
-}
-
-// PARSER E LEITOR DE ARQUIVOS DE PROJETO CONSTRUCT 3 (.C3P VIA JSZIP)
-async function parseC3PFile(arrayBuffer) {
-    if (typeof JSZip === 'undefined') {
-        throw new Error("Biblioteca JSZip para descompactação de arquivos .c3p não foi encontrada.");
-    }
-
-    const zip = await JSZip.loadAsync(arrayBuffer);
-
-    // Buscar o arquivo principal de manifesto do projeto (.c3proj / project.c3proj / c3project)
-    let projectFile = zip.file("project.c3proj") || zip.file("c3project") || zip.file("c3proj");
-    if (!projectFile) {
-        const matches = zip.file(/\.c3proj$/i);
-        if (matches && matches.length > 0) {
-            projectFile = matches[0];
-        }
-    }
-
-    let projectData = null;
-    if (projectFile) {
-        try {
-            const jsonStr = await projectFile.async("string");
-            projectData = JSON.parse(jsonStr);
-        } catch (e) {
-            console.warn("[Assistente IA] Aviso ao interpretar manifesto .c3proj:", e);
-        }
-    }
-
-    let summary = "=== MANIFESTO E ESTRUTURA DO PROJETO CONSTRUCT 3 (.C3P) ===\n";
-
-    if (projectData) {
-        summary += `\n📦 PROJETO: ${projectData.name || 'Sem Nome'}`;
-        if (projectData.author) summary += ` | Autor: ${projectData.author}`;
-        if (projectData.version) summary += ` | Versão: ${projectData.version}`;
-        summary += `\n`;
-
-        // OBJETOS E COMPORTAMENTOS (BEHAVIORS)
-        if (projectData.objectTypes && projectData.objectTypes.length > 0) {
-            summary += `\n🎨 OBJETOS E COMPORTAMENTOS DA CENA (${projectData.objectTypes.length}):\n`;
-            projectData.objectTypes.forEach(obj => {
-                const plugin = obj["plugin-id"] || obj.pluginId || "Objeto";
-                let behaviorsStr = "";
-                if (obj.behaviorTypes && obj.behaviorTypes.length > 0) {
-                    const bList = obj.behaviorTypes.map(b => `${b.name || b.id} [${b["behavior-id"] || b.behaviorId}]`);
-                    behaviorsStr = ` | Comportamentos: [${bList.join(", ")}]`;
-                }
-                summary += `  • ${obj.name} (Plugin: ${plugin})${behaviorsStr}\n`;
-            });
-        }
-
-        // LAYOUTS / FASES
-        if (projectData.layouts && projectData.layouts.length > 0) {
-            summary += `\n🖼️ LAYOUTS / FASES (${projectData.layouts.length}):\n`;
-            projectData.layouts.forEach(l => {
-                summary += `  • ${l.name || l.sid} (Tamanho: ${l.width || '?'}x${l.height || '?'})\n`;
-            });
-        }
-
-        // FOLHAS DE EVENTOS
-        if (projectData.eventSheets && projectData.eventSheets.length > 0) {
-            summary += `\n📜 FOLHAS DE EVENTOS DE LÓGICA (${projectData.eventSheets.length}):\n`;
-            projectData.eventSheets.forEach(es => {
-                summary += `  • ${es.name || es.sid}\n`;
-            });
-        }
-    }
-
-    // EXTRAIR EVENTOS E AÇÕES DAS FOLHAS DE EVENTOS DA PASTA eventSheets/
-    const eventFiles = zip.file(/^eventSheets\//i);
-    if (eventFiles && eventFiles.length > 0) {
-        summary += `\n⚡ LÓGICA E EVENTOS PROGRAMADOS NO PROJETO:\n`;
-        for (const file of eventFiles) {
-            if (file.name.endsWith('/') || file.dir) continue;
-            try {
-                const esContent = await file.async("string");
-                const esJson = JSON.parse(esContent);
-                const esName = esJson.name || file.name.replace(/^eventSheets\//i, '').replace(/\.json$/i, '');
-                summary += `\n--- [Folha de Eventos: ${esName}] ---\n`;
-                if (esJson.events && Array.isArray(esJson.events)) {
-                    summary += formatC3Events(esJson.events);
-                }
-            } catch (err) {
-                console.warn(`[Assistente IA] Erro ao extrair folha de eventos ${file.name}:`, err);
-            }
-        }
-    }
-
-    return summary;
-}
-
-function formatC3Events(events, depth = 0) {
-    let text = "";
-    const indent = "  ".repeat(depth);
-    
-    events.forEach(ev => {
-        if (ev.eventType === "comment") {
-            text += `${indent}💬 // ${ev.text}\n`;
-        } else if (ev.eventType === "block" || ev.conditions || ev.actions) {
-            let condList = [];
-            if (ev.conditions && Array.isArray(ev.conditions)) {
-                ev.conditions.forEach(c => {
-                    const target = c.objectType || c.type || "Sistema";
-                    const condName = c.id || c.cid || "Condição";
-                    condList.push(`${target}: ${condName}`);
-                });
-            }
-            
-            let actList = [];
-            if (ev.actions && Array.isArray(ev.actions)) {
-                ev.actions.forEach(a => {
-                    const target = a.objectType || a.type || "Sistema";
-                    const actName = a.id || a.aid || "Ação";
-                    actList.push(`${target} ➔ ${actName}`);
-                });
-            }
-            
-            if (condList.length > 0) {
-                text += `${indent}• Se (${condList.join(" E ")}):\n`;
-            } else {
-                text += `${indent}• Evento:\n`;
-            }
-
-            if (actList.length > 0) {
-                actList.forEach(act => {
-                    text += `${indent}   ⚡ ${act}\n`;
-                });
-            }
-
-            if (ev.children && Array.isArray(ev.children)) {
-                text += formatC3Events(ev.children, depth + 1);
-            }
-        }
-    });
-
-    return text;
-}
-
-// MANIPULADOR DE ARQUIVOS ANEXADOS DE GDD (.MD, .TXT, .JSON) E CONSTRUCT 3 (.C3P / .ZIP)
-let currentAttachedFile = null;
-
-function handleFileSelected(event) {
-    const file = event.target.files[0];
-    if (!file) return;
-
-    const lowerName = file.name.toLowerCase();
-    const isC3P = lowerName.endsWith(".c3p") || lowerName.endsWith(".zip");
-
-    // Troca fluida de persona: se for projeto Construct 3 e o aluno estiver em outra persona de Games, altera automaticamente
-    if (isC3P && appState.area === 'games' && appState.subSeletor !== 'construct') {
-        selectSubselector('construct');
-        showStatusToast('Projeto Construct 3 (.c3p) detectado! Persona alternada para Construct 3. 🏗️');
-    }
-
-    if (isC3P) {
-        const reader = new FileReader();
-        reader.onload = async function(e) {
-            try {
-                const arrayBuffer = e.target.result;
-                const c3pSummary = await parseC3PFile(arrayBuffer);
-
-                currentAttachedFile = {
-                    name: file.name,
-                    content: c3pSummary,
-                    isC3P: true
-                };
-
-                updateAttachmentUI(file.name, file.size);
-            } catch (err) {
-                alert("Erro ao ler o projeto Construct 3 (.c3p): " + err.message);
-                removeAttachedFile();
-            }
-        };
-        reader.readAsArrayBuffer(file);
-    } else {
-        const reader = new FileReader();
-        reader.onload = function(e) {
-            currentAttachedFile = {
-                name: file.name,
-                content: e.target.result,
-                isC3P: false
-            };
-
-            updateAttachmentUI(file.name, file.size);
-        };
-        reader.readAsText(file);
-    }
-}
-
-function updateAttachmentUI(fileName, fileSize) {
-    const fileNameEl = document.getElementById("attached-filename");
-    const fileSizeEl = document.getElementById("attached-filesize");
-    const fileShelf = document.getElementById("file-attachment-shelf") || document.getElementById("file-attachment-bar");
-
-    if (fileNameEl) fileNameEl.textContent = fileName;
-    if (fileSizeEl) {
-        const sizeKb = (fileSize / 1024).toFixed(1);
-        fileSizeEl.textContent = `(${sizeKb} KB)`;
-    }
-    if (fileShelf) fileShelf.style.display = "flex";
-}
-
-function removeAttachedFile() {
-    currentAttachedFile = null;
-    const fileInput = document.getElementById("file-input-gdd");
-    const fileShelf = document.getElementById("file-attachment-shelf") || document.getElementById("file-attachment-bar");
-    if (fileInput) fileInput.value = "";
-    if (fileShelf) fileShelf.style.display = "none";
 }
 
 // CONTROLE DE BLOQUEIO TEMPORÁRIO E CONTAGEM REGRESSIVA PARA ERROS DE COTA (HTTP 429)
@@ -1449,6 +1258,7 @@ window.simulateQuotaExceededTest = function () {
 // 12. ENVIO DE MENSAGENS NO CHAT (COM SUPORTE A GEMINI REAL OU SIMULAÇÃO)
 async function sendMessage() {
     if (!ENABLED_SUBSELECTORS[appState.subSeletor]) return;
+    if (appState.isRequestInFlight) return;
 
     if (quotaCooldownRemaining > 0) {
         showStatusToast(`⏳ Aguarde ${quotaCooldownRemaining}s antes de enviar uma nova pergunta.`);
@@ -1458,40 +1268,21 @@ async function sendMessage() {
     const textarea = document.getElementById('chat-textarea');
     const text = textarea.value.trim();
 
-    // Se não houver texto E não houver arquivo anexado, ignora o envio
-    if (!text && !currentAttachedFile) return;
+    if (!text) return;
 
     const chatHistory = document.getElementById('chat-history');
 
-    // Prepara o conteúdo visual da mensagem do usuário e o prompt real enviado para a API
-    let userBubbleHtml = "";
-    let promptForApi = text;
-
-    if (currentAttachedFile) {
-        const fileKb = (currentAttachedFile.content.length / 1024).toFixed(1);
-        const iconSvg = currentAttachedFile.isC3P ?
-            `<svg class="file-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>` :
-            `<svg class="file-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>`;
-
-        const attachedBadgeHtml = `
-            <div class="msg-attached-badge">
-                ${iconSvg}
-                <strong>${escapeHtml(currentAttachedFile.name)}</strong> (${fileKb} KB)
-            </div>`;
-        
-        const fileTypeLabel = currentAttachedFile.isC3P ? "[Projeto Construct 3 (.c3p) enviado para análise de objetos, comportamentos e eventos]" : "[Arquivo enviado para análise]";
-        userBubbleHtml = attachedBadgeHtml + (text ? `<div>${escapeHtml(text)}</div>` : `<div style="font-style: italic; opacity: 0.85;">${fileTypeLabel}</div>`);
-        
-        promptForApi = `[ARQUIVO ANEXADO PELO ALUNO: ${currentAttachedFile.name}]\n\`\`\`markdown\n${currentAttachedFile.content}\n\`\`\`\n\n${text || "Por favor, analise a estrutura, objetos, comportamentos e a lógica do meu projeto enviado acima e me ajude a resolver minha dúvida."}`;
-    } else {
-        userBubbleHtml = escapeHtml(text);
-    }
+    const userBubbleHtml = escapeHtml(text);
+    const promptForApi = text;
 
     // Remove welcome card se for o primeiro envio
     const welcomeCard = document.getElementById('welcome-card');
     if (welcomeCard && welcomeCard.parentElement) {
         welcomeCard.style.display = 'none';
     }
+
+    // Remove erro ou loading anterior do DOM se houver
+    document.querySelectorAll('#error-bubble-card, #loading-bubble').forEach(el => el.remove());
 
     // Adiciona Mensagem do Usuário no chat
     const userMsg = document.createElement('div');
@@ -1502,10 +1293,9 @@ async function sendMessage() {
     `;
     chatHistory.appendChild(userMsg);
 
-    // Limpa o textarea e remove o anexo
+    // Limpa o textarea
     textarea.value = '';
     textarea.style.height = '24px';
-    removeAttachedFile();
     chatHistory.scrollTop = chatHistory.scrollHeight;
 
     // Salva a requisição atual no estado para permitir retry rápido em caso de erro
@@ -1520,9 +1310,7 @@ async function sendMessage() {
     // SE HOUVER API KEY OU PROXY DA ESCOLA CONFIGURADO, EXECUTA A CHAMADA REAL AO GEMINI!
     const effectiveKey = getEffectiveApiKey();
     if (effectiveKey || DEFAULT_TEACHER_PROXY_URL) {
-        // Remove erro anterior do DOM se houver
-        const oldErrCard = document.getElementById('error-bubble-card');
-        if (oldErrCard) oldErrCard.remove();
+        appState.isRequestInFlight = true;
 
         const loadingMsg = document.createElement('div');
         loadingMsg.className = 'chat-message assistant';
@@ -1554,6 +1342,8 @@ async function sendMessage() {
             const errMsg = buildErrorBubbleCard(err);
             chatHistory.appendChild(errMsg);
             saveChatToStorage();
+        } finally {
+            appState.isRequestInFlight = false;
         }
         chatHistory.scrollTop = chatHistory.scrollHeight;
         return;
@@ -1590,23 +1380,38 @@ function handleKeyDown(event) {
 
 // RE-EXECUTAR A ÚLTIMA MENSAGEM QUE FALHOU AO APERTAR 'TENTAR NOVAMENTE'
 async function retryLastFailedMessage() {
+    if (appState.isRequestInFlight) return;
+
     if (quotaCooldownRemaining > 0) {
         showStatusToast(`⏳ Aguarde ${quotaCooldownRemaining}s antes de tentar novamente.`);
         return;
     }
 
-    if (!appState.lastFailedRequest || !appState.lastFailedRequest.promptForApi) {
+    let promptForApi = appState.lastFailedRequest?.promptForApi;
+    if (!promptForApi) {
+        const userBubbles = document.querySelectorAll('#chat-history .chat-message.user .message-bubble');
+        const lastBubble = userBubbles[userBubbles.length - 1];
+        if (lastBubble && lastBubble.textContent.trim()) {
+            promptForApi = lastBubble.textContent.trim();
+            appState.lastFailedRequest = {
+                promptForApi: promptForApi,
+                userBubbleHtml: lastBubble.innerHTML
+            };
+        }
+    }
+
+    if (!promptForApi) {
         showStatusToast('Nenhuma requisição pendente para tentar novamente.');
         return;
     }
 
-    const promptForApi = appState.lastFailedRequest.promptForApi;
     const chatHistory = document.getElementById('chat-history');
     if (!chatHistory) return;
 
-    // Remove card de erro anterior se presente no DOM
-    const oldErrCard = document.getElementById('error-bubble-card');
-    if (oldErrCard) oldErrCard.remove();
+    appState.isRequestInFlight = true;
+
+    // Remove quaisquer cards de erro ou loading anteriores no DOM
+    document.querySelectorAll('#error-bubble-card, #loading-bubble').forEach(el => el.remove());
 
     // Adiciona o indicador de carregamento
     const loadingMsg = document.createElement('div');
@@ -1640,6 +1445,8 @@ async function retryLastFailedMessage() {
         const errMsg = buildErrorBubbleCard(err);
         chatHistory.appendChild(errMsg);
         saveChatToStorage();
+    } finally {
+        appState.isRequestInFlight = false;
     }
     chatHistory.scrollTop = chatHistory.scrollHeight;
 }
